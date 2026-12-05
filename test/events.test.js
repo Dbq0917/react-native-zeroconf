@@ -125,3 +125,15 @@ test('removeDeviceListeners removes every native listener', () => {
   zeroconf.removeDeviceListeners()
   expect(RN.listenerCount()).toBe(0)
 })
+
+test('a resolution arriving after stop is ignored, and a new scan accepts again', () => {
+  const zeroconf = new Zeroconf()
+  zeroconf.scan({ type: 'ipp' })
+  zeroconf.stop()
+  RN.emit('RNZeroconfResolved', { name: 'Late', addresses: ['10.0.0.9'] })
+  expect(zeroconf.getServices()).toEqual({})
+
+  zeroconf.scan({ type: 'ipp' })
+  RN.emit('RNZeroconfResolved', { name: 'Next', addresses: ['10.0.0.10'] })
+  expect(Object.keys(zeroconf.getServices())).toEqual(['Next'])
+})

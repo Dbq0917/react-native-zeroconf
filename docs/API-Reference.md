@@ -141,18 +141,22 @@ React hook that scans while the component is mounted. Takes the `scan()` options
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | Scan only while `true` |
+| `persist` | boolean | `true` | Keep the result and load it on the next launch |
+| `storage` | `ScanStorage` | AsyncStorage, localStorage, or memory | Object with `getItem` / `setItem`, sync or async |
+| `storageKey` | string | one key per scan type | Override the persistence key |
 
 Returns:
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `services` | `Service[]` | Resolved services, updated as they are found, resolved or removed |
+| `devices` | `Device[]` | Services grouped into one row per device, with the newest address |
 | `isScanning` | boolean | Whether a scan is running |
 | `error` | `ZeroconfError \| null` | Last error, reset when a new scan starts |
 | `stop()` | function | Stops scanning |
-| `restart()` | function | Clears the services and scans again |
+| `restart()` | function | Scans again, keeping the last known devices visible until they are refreshed |
 
-It scans again when the options change, and stops and removes its listeners on unmount. Each hook runs its own scan, so several hooks can scan different types at once.
+It scans again when the options change, and stops and removes its listeners on unmount. Each hook runs its own scan, so several hooks can scan different types at once. Hooks scanning the same type read one shared catalog, so additions, updates and removals are visible in every list. Native events that arrive after a component unmounts are ignored.
 
 ### `updateService(name, options)`
 

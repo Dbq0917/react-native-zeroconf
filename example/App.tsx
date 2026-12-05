@@ -3,7 +3,15 @@ import { ActivityIndicator, FlatList, Platform, Pressable, RefreshControl, Style
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
 import { StatusBar } from 'expo-status-bar'
 import { MaterialCommunityIcons } from '@expo/vector-icons'
-import Zeroconf, { ImplType, Service, ServiceType, ZeroconfError, useServiceTypes, useZeroconf } from 'react-native-zeroconf'
+import Zeroconf, {
+  ImplType,
+  Service,
+  ServiceType,
+  ZeroconfError,
+  groupServicesByDevice,
+  useServiceTypes,
+  useZeroconf,
+} from 'react-native-zeroconf'
 import { IOS_TYPES, deviceIcon, typeInfo, typeKey } from './serviceTypes'
 
 // DNSSD gives host names on every Android version, used to group services by device
@@ -86,13 +94,19 @@ function Browser() {
   }, [])
 
   const refresh = () => {
-    setServicesByType({})
     setErrors({})
     setRound(r => r + 1)
     listed.restart()
   }
 
-  const devices = useMemo(() => groupByDevice(Object.values(servicesByType).flat()), [servicesByType])
+  const activeTypeKeys = useMemo(() => new Set(types.map(typeKey)), [types])
+  const services = useMemo(
+    () => Object.entries(servicesByType)
+      .filter(([key]) => activeTypeKeys.has(key))
+      .flatMap(([, found]) => found),
+    [servicesByType, activeTypeKeys],
+  )
+  const devices = useMemo(() => groupServicesByDevice(services), [services])
   const error = listed.error ?? Object.values(errors)[0]
 
   return (
@@ -147,8 +161,6 @@ function TypeScanner({
 
   useEffect(() => onServices(key, services.map(service => ({ ...service, serviceType }))), [key, services, serviceType, onServices])
   useEffect(() => onError(key, error), [key, error, onError])
-  // Forget this type's services when its scan goes away
-  useEffect(() => () => onServices(key, []), [key, onServices])
 
   return null
 }
@@ -206,40 +218,6 @@ function DeviceRow({ device }: { device: Device }) {
       ) : null}
     </Pressable>
   )
-}
-
-// Services advertised by the same host are one device
-function groupByDevice(services: FoundService[]): Device[] {
-  const byHost = new Map<string, FoundService[]>()
-  for (const service of services) {
-    const host = service.host || service.addresses[0] || service.name
-    byHost.set(host, [...(byHost.get(host) ?? []), service])
-  }
-  return [...byHost]
-    .map(([host, hostServices]) => ({
-      host,
-      name: deviceName(host, hostServices),
-      address: displayAddress(hostServices),
-      services: hostServices.sort((a, b) => typeInfo(a.serviceType).label.localeCompare(typeInfo(b.serviceType).label)),
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name))
-}
-
-// The first address reachable from other devices: IPv4 first, no loopback or link-local addresses
-function displayAddress(services: FoundService[]): string | undefined {
-  const addresses = services.flatMap(service => service.addresses)
-  return addresses.find(address => !/^(127\.|169\.254\.|::1$|fe80:)/i.test(address)) ?? addresses[0]
-}
-
-// Friendly names come from the services: Chromecasts have one in their TXT record, AirPlay audio names are "MAC@Name"
-function deviceName(host: string, services: FoundService[]): string {
-  for (const service of services) {
-    const { type } = service.serviceType
-    if (type === 'googlecast' && service.txt.fn) return service.txt.fn
-    if (type === 'airplay' || type === 'companion-link') return service.name
-    if (type === 'raop' && service.name.includes('@')) return service.name.split('@').slice(1).join('@')
-  }
-  return host.replace(/\.local\.?$/, '')
 }
 
 const styles = StyleSheet.create({

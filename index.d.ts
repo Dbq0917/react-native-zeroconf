@@ -22,6 +22,26 @@ export interface Service {
   txt: Record<string, string>
 }
 
+/** One physical device, with every service it advertises */
+export interface Device<S extends Service = Service> {
+  /** Stable identity, based on a TXT id, the host, or the service name */
+  key: string
+  host: string
+  name: string
+  /** Address of the most recent resolution */
+  address?: string
+  /** All current addresses, IPv4 first */
+  addresses: string[]
+  services: S[]
+}
+
+/** Storage used to keep the last scan result. AsyncStorage-compatible. */
+export interface ScanStorage {
+  getItem(key: string): string | null | Promise<string | null>
+  setItem(key: string, value: string): void | Promise<void>
+  removeItem?(key: string): void | Promise<void>
+}
+
 type TxtValue = string | number | boolean
 
 /** TXT records as an object, or as [key, value] pairs to control the order */
@@ -246,11 +266,19 @@ export default class Zeroconf {
 export interface UseZeroconfOptions extends ScanOptions {
   /** Scan only while true, defaults to `true` */
   enabled?: boolean
+  /** Keep the last result and load it on the next launch, defaults to `true` */
+  persist?: boolean
+  /** Storage adapter, defaults to AsyncStorage or localStorage when available */
+  storage?: ScanStorage
+  /** Override the storage key, by default one key per scan type */
+  storageKey?: string
 }
 
 export interface UseZeroconfResult {
   /** Resolved services, updated as they are found, resolved and removed */
   services: Service[]
+  /** The same services grouped into one row per physical device */
+  devices: Device[]
   isScanning: boolean
   /** Last error, reset when a new scan starts */
   error: ZeroconfError | null
@@ -268,6 +296,9 @@ export function useZeroconf(options?: UseZeroconfOptions): UseZeroconfResult
 export interface UseServiceTypesOptions extends ServiceTypesScanOptions {
   /** Scan only while true, defaults to `true` */
   enabled?: boolean
+  persist?: boolean
+  storage?: ScanStorage
+  storageKey?: string
 }
 
 export interface UseServiceTypesResult {
@@ -283,3 +314,40 @@ export interface UseServiceTypesResult {
 
 /** Lists the service types advertised on the network while mounted */
 export function useServiceTypes(options?: UseServiceTypesOptions): UseServiceTypesResult
+
+/** Stable identity of a device, independent from its current address */
+export function deviceKeyOf(service: Service): string
+
+/** Identity of one advertised service within a scan type */
+export function serviceKeyOf(service: Service, context?: { type?: string; protocol?: string }): string
+
+/** Group services advertised by the same device into one row each */
+export function groupServicesByDevice<S extends Service>(
+  services: S[] | Map<unknown, S> | Iterable<[unknown, S]>,
+  context?: { type?: string; protocol?: string },
+): Device<S>[]
+
+/** Alias of `groupServicesByDevice` */
+export function servicesToDevices<S extends Service>(
+  services: S[],
+  context?: { type?: string; protocol?: string },
+): Device<S>[]
+
+/** Add or replace one service, replacing the old addresses of the same service */
+export function upsertService<S extends Service>(
+  services: Map<string, S>,
+  service: S,
+  context?: { type?: string; protocol?: string },
+): Map<string, S>
+
+/** Remove services by key, full name or name */
+export function removeService<S extends Service>(
+  services: Map<string, S>,
+  keyOrName: string,
+): Array<{ key: string; service: S }>
+
+/** Decode the append-only storage journal, dropping only an incomplete tail entry */
+export function decodeJournal(text: string): unknown[]
+
+/** Drop the in-memory catalogs; persisted results stay in storage */
+export function clearScanCatalogs(): void

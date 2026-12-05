@@ -7,7 +7,7 @@
   "scripts": {
     "lint": "eslint src/*.js",
     "format": "prettier --write src/*.js",
-    "build": "rm -rf dist && mkdir dist && babel src -o dist/index.js",
+    "build": "rm -rf dist && babel src --out-dir dist",
     "test": "jest",
     "typecheck": "tsc -p test/types"
   },

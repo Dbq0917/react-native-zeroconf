@@ -1,6 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Platform, NativeModules, DeviceEventEmitter, PermissionsAndroid } from 'react-native'
 import { EventEmitter } from 'events'
+import { ScanCatalog, scanStorageKey } from './scanStore'
+
+export {
+  ScanCatalog,
+  appendJournalLine,
+  createMemoryStorage,
+  decodeJournal,
+  deviceKeyOf,
+  groupServicesByDevice,
+  groupServicesByDevice as groupByDevice,
+  mergeJournal,
+  normalizeService,
+  removeService,
+  scanStorageKey,
+  serviceKeyOf,
+  upsertService,
+} from './scanStore'
+
+export { groupServicesByDevice as servicesToDevices } from './scanStore'
 
 const RNZeroconf = NativeModules.RNZeroconf
 
@@ -129,6 +148,7 @@ export default class Zeroconf extends EventEmitter {
     this._scanImplType = null
     this._scanId = `zeroconf-${++instanceCount}`
     this._hasScanned = false
+    this._acceptingEvents = true
     this._dListeners = {}
 
     this.addDeviceListeners()
@@ -155,13 +175,13 @@ export default class Zeroconf extends EventEmitter {
     })
 
     this._dListeners.error = DeviceEventEmitter.addListener('RNZeroconfError', err => {
-      if (this._isOwnEvent(err) && this.listenerCount('error') > 0) {
+      if (this._acceptingEvents && this._isOwnEvent(err) && this.listenerCount('error') > 0) {
         this.emit('error', toError(err))
       }
     })
 
     this._dListeners.found = DeviceEventEmitter.addListener('RNZeroconfFound', service => {
-      if (!service || !service.name || !this._isOwnEvent(service)) {
+      if (!service || !service.name || !this._acceptingEvents || !this._isOwnEvent(service)) {
         return
       }
       const { name } = service
@@ -176,13 +196,17 @@ export default class Zeroconf extends EventEmitter {
         return
       }
 
-      this._services[name] = { name }
+      // A found event can arrive again while the service is already resolved;
+      // it must not downgrade the canonical entry to a name-only record.
+      if (!this._services[name] || !this._services[name].addresses) {
+        this._services[name] = { name }
+      }
       this.emit('found', name)
       this.emit('update')
     })
 
     this._dListeners.remove = DeviceEventEmitter.addListener('RNZeroconfRemove', service => {
-      if (!service || !service.name || !this._isOwnEvent(service)) {
+      if (!service || !service.name || !this._acceptingEvents || !this._isOwnEvent(service)) {
         return
       }
       const { name } = service
@@ -204,7 +228,7 @@ export default class Zeroconf extends EventEmitter {
     })
 
     this._dListeners.resolved = DeviceEventEmitter.addListener('RNZeroconfResolved', data => {
-      if (!data || !data.name || !this._isOwnEvent(data)) {
+      if (!data || !data.name || !this._acceptingEvents || !this._isOwnEvent(data)) {
         return
       }
 
@@ -316,6 +340,7 @@ export default class Zeroconf extends EventEmitter {
     this._serviceTypes = {}
     this._scanningTypes = scanningTypes
     this._hasScanned = true
+    this._acceptingEvents = true
     this.emit('update')
     if (Platform.OS === 'android') {
       if (this._scanImplType && implType !== this._scanImplType) {
@@ -347,6 +372,9 @@ export default class Zeroconf extends EventEmitter {
    * Defaults to the implementation used by the last scan
    */
   stop(implType = this._scanImplType || ImplType.NSD) {
+    // Native callbacks can arrive after the screen is gone. From here on they
+    // must not mutate this instance's results.
+    this._acceptingEvents = false
     if (Platform.OS === 'android') {
       RNZeroconf.stop(this._scanId, implType)
     } else {
@@ -461,43 +489,159 @@ export default class Zeroconf extends EventEmitter {
   }
 }
 
-// Runs a scan while mounted and enabled, and again when deps change or on restart
-function useScan(enabled, startScan, read, deps) {
+// One catalog per scan kind/options, shared by every mounted hook that asks for it
+const scanCatalogs = new Map()
+const storageIdentities = new WeakMap()
+let storageIdentityCount = 0
+
+const storageIdentity = storage => {
+  if (!storage || typeof storage !== 'object') {
+    return ''
+  }
+  if (!storageIdentities.has(storage)) {
+    storageIdentityCount += 1
+    storageIdentities.set(storage, storageIdentityCount)
+  }
+  return storageIdentities.get(storage)
+}
+
+const scanCatalogKey = (kind, options) =>
+  JSON.stringify([
+    Platform.OS,
+    kind,
+    options.type,
+    options.protocol,
+    options.domain,
+    options.implType,
+    options.subtype,
+    options.networkInterface,
+    options.storageKey || '',
+    storageIdentity(options.storage),
+    options.persist !== false,
+  ])
+
+const getScanCatalog = (kind, options) => {
+  const key = scanCatalogKey(kind, options)
+  let catalog = scanCatalogs.get(key)
+  if (!catalog) {
+    catalog = new ScanCatalog({
+      kind,
+      context: { type: options.type, protocol: options.protocol },
+      storage: options.storage,
+      storageKey: options.storageKey || scanStorageKey(kind, options),
+      persist: options.persist !== false,
+    })
+    scanCatalogs.set(key, catalog)
+  }
+  return catalog
+}
+
+/**
+ * Drop all in-memory catalogs. Persisted results are kept, so the next scan
+ * hydrates from them again.
+ */
+export function clearScanCatalogs() {
+  for (const catalog of scanCatalogs.values()) {
+    catalog.dispose()
+  }
+  scanCatalogs.clear()
+}
+
+// Runs a scan while mounted and enabled, and again when deps change or on restart.
+// Native events mutate the shared catalog; each hook only reads it.
+function useScan(kind, options, enabled, startScan, select, deps) {
+  const { storage, storageKey, persist } = options
+  const catalogRef = useRef(null)
   const zeroconfRef = useRef(null)
-  const [items, setItems] = useState([])
+  const selectRef = useRef(select)
+  selectRef.current = select
+
+  if (!catalogRef.current) {
+    catalogRef.current = getScanCatalog(kind, options)
+  }
+  const [items, setItems] = useState(() => select(catalogRef.current))
+  const [devices, setDevices] = useState(() => catalogRef.current.devices())
   const [isScanning, setIsScanning] = useState(false)
   const [error, setError] = useState(null)
   const [scanCount, setScanCount] = useState(0)
-  const readRef = useRef(read)
-  readRef.current = read
+  const key = scanCatalogKey(kind, options)
 
   useEffect(() => {
+    const catalog = getScanCatalog(kind, options)
+    catalogRef.current = catalog
+    let active = true
+    setIsScanning(false)
+    setError(null)
+
+    const updateItems = () => {
+      if (!active) {
+        return
+      }
+      setItems(selectRef.current(catalog))
+      setDevices(catalog.devices())
+    }
+    const unsubscribeCatalog = catalog.subscribe(updateItems)
+
     const zeroconf = new Zeroconf()
     zeroconfRef.current = zeroconf
     const unsubscribes = [
-      zeroconf.subscribe('start', () => setIsScanning(true)),
-      zeroconf.subscribe('stop', () => setIsScanning(false)),
-      zeroconf.subscribe('update', () => setItems(readRef.current(zeroconf))),
-      zeroconf.subscribe('error', setError),
+      zeroconf.subscribe('start', () => {
+        if (active) {
+          setIsScanning(true)
+        }
+      }),
+      zeroconf.subscribe('stop', () => {
+        if (active) {
+          setIsScanning(false)
+        }
+      }),
+      zeroconf.subscribe('found', name => {
+        if (active) {
+          catalog.upsert({ name })
+        }
+      }),
+      zeroconf.subscribe('resolved', service => {
+        if (active) {
+          catalog.upsert(service)
+        }
+      }),
+      zeroconf.subscribe('remove', name => {
+        if (active) {
+          catalog.remove(name)
+        }
+      }),
+      zeroconf.subscribe('typeFound', serviceType => {
+        if (active) {
+          catalog.upsertType(serviceType)
+        }
+      }),
+      zeroconf.subscribe('typeRemove', serviceType => {
+        if (active) {
+          catalog.removeType(serviceType)
+        }
+      }),
+      zeroconf.subscribe('error', err => {
+        if (active) {
+          setError(err)
+        }
+      }),
     ]
+
+    updateItems()
+    if (enabled) {
+      startScan(zeroconf)
+    }
+
     return () => {
+      active = false
       unsubscribes.forEach(unsubscribe => unsubscribe())
+      unsubscribeCatalog()
       zeroconf.stop()
       zeroconf.removeDeviceListeners()
       zeroconfRef.current = null
+      catalogRef.current = null
     }
-  }, [])
-
-  useEffect(() => {
-    const zeroconf = zeroconfRef.current
-    if (!zeroconf || !enabled) {
-      return undefined
-    }
-    setItems([])
-    setError(null)
-    startScan(zeroconf)
-    return () => zeroconf.stop()
-  }, [enabled, scanCount, ...deps])
+  }, [enabled, scanCount, key, storage, storageKey, persist, ...deps])
 
   const stop = useCallback(() => {
     if (zeroconfRef.current) {
@@ -506,7 +650,7 @@ function useScan(enabled, startScan, read, deps) {
   }, [])
   const restart = useCallback(() => setScanCount(count => count + 1), [])
 
-  return { items, isScanning, error, stop, restart }
+  return { items, devices, isScanning, error, stop, restart }
 }
 
 /**
@@ -526,8 +670,25 @@ export function useZeroconf(options = {}) {
     subtype,
     networkInterface,
     enabled = true,
+    storage,
+    storageKey,
+    persist = true,
   } = options
-  const { items, ...scan } = useScan(
+  const scanOptions = {
+    type,
+    protocol,
+    domain,
+    implType,
+    resolveTimeout,
+    subtype,
+    networkInterface,
+    storage,
+    storageKey,
+    persist,
+  }
+  const { items, devices, ...scan } = useScan(
+    'services',
+    scanOptions,
     enabled,
     zeroconf =>
       zeroconf.scan({
@@ -539,11 +700,10 @@ export function useZeroconf(options = {}) {
         subtype,
         networkInterface,
       }),
-    // Found services only have a name until they are resolved
-    zeroconf => Object.values(zeroconf.getServices()).filter(service => service.addresses),
+    catalog => catalog.read(),
     [type, protocol, domain, implType, resolveTimeout, subtype, networkInterface],
   )
-  return { services: items, ...scan }
+  return { services: items, devices, ...scan }
 }
 
 /**
@@ -552,11 +712,22 @@ export function useZeroconf(options = {}) {
  * const { serviceTypes, isScanning, error, stop, restart } = useServiceTypes()
  */
 export function useServiceTypes(options = {}) {
-  const { domain, implType, networkInterface, enabled = true } = options
+  const { domain, implType, networkInterface, enabled = true, storage, storageKey, persist = true } = options
+  const scanOptions = {
+    ...SERVICE_TYPES,
+    domain,
+    implType,
+    networkInterface,
+    storage,
+    storageKey,
+    persist,
+  }
   const { items, ...scan } = useScan(
+    'types',
+    scanOptions,
     enabled,
     zeroconf => zeroconf.scanServiceTypes({ domain, implType, networkInterface }),
-    zeroconf => zeroconf.getServiceTypes(),
+    catalog => catalog.read(),
     [domain, implType, networkInterface],
   )
   return { serviceTypes: items, ...scan }
